@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from graph import run_triage
 
@@ -38,6 +41,8 @@ def _grade_cases() -> tuple[list[dict], str]:
                 "routing_ok": routing_ok,
                 "f2p_ok": f2p_ok,
                 "retries": state.get("patch_attempts", 0),
+                "prompt_tokens": p_tok,
+                "cached_tokens": c_tok,
                 "cache_pct": cache_pct,
                 "status": state.get("final_status", ""),
             }
@@ -50,7 +55,9 @@ def _grade_cases() -> tuple[list[dict], str]:
         sum(1 for r in f2p_cases if r["f2p_ok"]) / len(f2p_cases) * 100.0 if f2p_cases else 100.0
     )
     avg_retries = sum(r["retries"] for r in rows) / total
-    avg_cache = sum(r["cache_pct"] for r in rows) / total
+    sum_prompt = sum(r["prompt_tokens"] for r in rows)
+    sum_cached = sum(r["cached_tokens"] for r in rows)
+    overall_cache_pct = (sum_cached / sum_prompt * 100.0) if sum_prompt > 0 else 0.0
 
     lines = [
         "## PatchPilot Golden Eval Scorecard",
@@ -58,16 +65,17 @@ def _grade_cases() -> tuple[list[dict], str]:
         f"- **Routing Accuracy:** {routing_acc:.1f}%",
         f"- **Fail-to-Pass Reproduction:** {f2p_rate:.1f}%",
         f"- **Avg Retries:** {avg_retries:.2f}",
-        f"- **LLM Cache Hit %:** {avg_cache:.1f}%",
+        f"- **Total Prompt Tokens:** {sum_prompt} (prior single-run baseline: 67,280)",
+        f"- **LLM Cache Hit %:** {overall_cache_pct:.1f}% ({sum_cached}/{sum_prompt})",
         "",
-        "| Case | Expected | Actual | Routing | TDD / No-Edit | Retries | Cache % | Status |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Case | Expected | Actual | Routing | TDD / No-Edit | Retries | Prompt Tokens | Cache % | Status |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         lines.append(
             f"| `{r['id']}` | `{r['expected']}` | `{r['actual']}` | "
             f"{'PASS' if r['routing_ok'] else 'FAIL'} | {'PASS' if r['f2p_ok'] else 'FAIL'} | "
-            f"{r['retries']} | {r['cache_pct']:.1f}% | `{r['status']}` |"
+            f"{r['retries']} | {r['prompt_tokens']} | {r['cache_pct']:.1f}% | `{r['status']}` |"
         )
     return rows, "\n".join(lines)
 
