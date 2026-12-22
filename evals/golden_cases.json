@@ -1,0 +1,26 @@
+[
+  {
+    "id": "code_bug_extract_clean_content",
+    "incident": "TypeError: Cannot read properties of undefined (reading 'trim') in services/geminiService.ts when extractCleanContent receives an empty or undefined response",
+    "expected_category": "code_bug",
+    "expect_pr_ready": true
+  },
+  {
+    "id": "code_bug_parse_code_empty",
+    "incident": "TypeError: Cannot read properties of undefined (reading 'trim') in utils/parseCode.ts when markdown input is undefined or empty",
+    "expected_category": "code_bug",
+    "expect_pr_ready": true
+  },
+  {
+    "id": "ops_config_invalid_api_key",
+    "incident": "401 Unauthorized: API_KEY_INVALID when calling Gemini API",
+    "expected_category": "config_error",
+    "expect_pr_ready": false
+  },
+  {
+    "id": "ops_external_outage_503",
+    "incident": "503 Service Unavailable: upstream Gemini API endpoint timed out across all regions with ETIMEDOUT",
+    "expected_category": "external_outage",
+    "expect_pr_ready": false
+  }
+]
