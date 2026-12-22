@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import difflib
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -71,7 +72,41 @@ def get_repo_tree(repo_dir: Path) -> str:
     return "\n".join(paths)
 
 
-def _read_existing_files(paths: list[str]) -> str:
+_SHARED_ROLE_PREFIX = """You are PatchPilot, a senior staff TypeScript + React engineer triaging and fixing production incidents.
+Work strictly from the repository file tree and retrieved code context below.
+Rules for code fixes:
+- Use surgical `search_block` / `replace_block` edits with exact verbatim lines from the file (only use `updated_content` for brand-new files).
+- NEVER use @ts-ignore, @ts-nocheck, @ts-expect-error, ': any', 'as any', or empty catch {} blocks.
+- NEVER modify .git/, package-lock.json, or .env* files.
+- If a repro test imports a helper from a module, ensure that helper is exported (e.g. `export const ...`).
+- If a repro test passes `undefined` or `null` to a function, widen the parameter type (e.g. `text?: string | null`) instead of casting `as any`.
+- Keep edits minimal (1-2 files when possible). If >2 files or >120 changed lines are needed, set is_multi_file_fix=True with a clear multi_file_justification."""
+
+
+def _build_shared_system_instruction(retrieved_context: str) -> str:
+    """Build an identical >1,024-token static prefix shared across classify and patch retries."""
+    return (
+        f"{_SHARED_ROLE_PREFIX}\n\n"
+        f"REPO FILE TREE (use exact relative paths for imports):\n{get_repo_tree(TARGET_REPO_DIR)}\n\n"
+        f"RETRIEVED CODE CONTEXT:\n{retrieved_context or '(none)'}"
+    )
+
+
+def _merge_line_windows(ranges: list[tuple[int, int]], total_lines: int) -> list[tuple[int, int]]:
+    if not ranges:
+        return []
+    sorted_r = sorted(ranges)
+    merged: list[tuple[int, int]] = [sorted_r[0]]
+    for start, end in sorted_r[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e + 1:
+            merged[-1] = (prev_s, max(prev_e, end))
+        else:
+            merged.append((start, end))
+    return [(max(1, s), min(total_lines, e)) for s, e in merged]
+
+
+def _read_existing_files(paths: list[str], retrieved_context: str = "") -> str:
     blocks: list[str] = []
     seen: set[str] = set()
     for rel in paths:
@@ -84,9 +119,27 @@ def _read_existing_files(paths: list[str]) -> str:
             p.relative_to(TARGET_REPO_DIR)
         except ValueError:
             continue
-        if p.is_file() and p.stat().st_size <= 150_000:
-            text = p.read_text(encoding="utf-8", errors="replace")
-            blocks.append(f"=== FULL FILE: {norm} ===\n{text}")
+        if not p.is_file() or p.stat().st_size > 150_000:
+            continue
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
+        if total <= 250:
+            blocks.append(f"=== FULL FILE: {norm} ===\n" + "\n".join(lines))
+            continue
+
+        # Large file (>250 lines): include top imports (1-45) + +-120 line windows around matched chunks
+        windows: list[tuple[int, int]] = [(1, min(45, total))]
+        pattern = re.compile(rf"--- {re.escape(norm)}:(\d+)-(\d+) ---")
+        matched = pattern.findall(retrieved_context)
+        if matched:
+            for s_str, e_str in matched:
+                windows.append((int(s_str) - 120, int(e_str) + 120))
+        else:
+            windows.append((max(1, total - 200), total))
+
+        merged = _merge_line_windows(windows, total)
+        sliced_parts = [f"// [lines {s}-{e} of {total}]\n" + "\n".join(lines[s - 1 : e]) for s, e in merged]
+        blocks.append(f"=== SLICED FILE ({total} lines): {norm} ===\n" + "\n...\n".join(sliced_parts))
     return "\n\n".join(blocks)
 
 
@@ -180,13 +233,18 @@ async def retrieve_code(state: TriageState) -> dict[str, Any]:
 
 async def classify_incident(state: TriageState) -> dict[str, Any]:
     parsed = state["parsed"]
+    shared_sys = _build_shared_system_instruction(state.get("retrieved_context", ""))
     dynamic = (
         f"INCIDENT:\n{state['incident_raw']}\n\n"
         f"PARSED:\n{parsed.model_dump_json() if parsed else '{}'}\n\n"
-        f"RETRIEVAL ATTEMPTS SO FAR: {state.get('retrieval_attempts', 0)}/{MAX_RETRIEVALS}\n\n"
-        f"RETRIEVED CODE CONTEXT:\n{state.get('retrieved_context', '(none)')}"
+        f"RETRIEVAL ATTEMPTS SO FAR: {state.get('retrieval_attempts', 0)}/{MAX_RETRIEVALS}"
     )
-    decision, usage = await call_gemini_structured_async(_CLASSIFY_PREFIX, dynamic, TriageDecision)
+    decision, usage = await call_gemini_structured_async(
+        _CLASSIFY_PREFIX,
+        dynamic,
+        TriageDecision,
+        system_instruction=shared_sys,
+    )
     trace = list(state.get("trace_log", []))
     trace.append(
         f"classify_incident -> category={decision.category} "
@@ -204,27 +262,31 @@ async def classify_incident(state: TriageState) -> dict[str, Any]:
 async def generate_patch(state: TriageState) -> dict[str, Any]:
     parsed = state["parsed"]
     decision = state["decision"]
+    retrieved = state.get("retrieved_context", "")
+    shared_sys = _build_shared_system_instruction(retrieved)
+
     target_files: list[str] = []
     if parsed:
         target_files.extend(parsed.suspected_files)
     if decision:
         target_files.extend(decision.follow_up_files)
-    full_files_ctx = _read_existing_files(target_files)
+    full_files_ctx = _read_existing_files(target_files, retrieved)
 
-    # Keep static prefix, repo tree, retrieved context, and files at the top for implicit caching;
-    # append dynamic retry feedback only at the bottom.
     feedback = state.get("last_error", "").strip()
     feedback_section = f"\n\nPREVIOUS ATTEMPT FAILED — FIX THIS:\n{feedback}" if feedback else ""
 
     dynamic = (
-        f"REPO FILE TREE (use exact relative paths for imports):\n{get_repo_tree(TARGET_REPO_DIR)}\n\n"
-        f"RETRIEVED CODE CHUNKS:\n{state.get('retrieved_context', '')}\n\n"
-        f"FULL TARGET FILE(S) ON DISK:\n{full_files_ctx or '(none)'}\n\n"
+        f"TARGET FILE WINDOW(S) ON DISK:\n{full_files_ctx or '(none)'}\n\n"
         f"INCIDENT:\n{state['incident_raw']}\n\n"
         f"TRIAGE REASONING:\n{decision.reasoning if decision else ''}"
         f"{feedback_section}"
     )
-    proposal, usage = await call_gemini_structured_async(_PATCH_PREFIX, dynamic, PatchProposal)
+    proposal, usage = await call_gemini_structured_async(
+        _PATCH_PREFIX,
+        dynamic,
+        PatchProposal,
+        system_instruction=shared_sys,
+    )
     attempts = state.get("patch_attempts", 0) + 1
     trace = list(state.get("trace_log", []))
     trace.append(

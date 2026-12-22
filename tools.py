@@ -19,6 +19,7 @@ MCP_URL = os.getenv("CODE_RAG_MCP_URL", "http://127.0.0.1:8765/mcp")
 CODE_RAG_REPO = os.getenv("CODE_RAG_REPO", "Built_site")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 MAX_RETRIEVALS = 2
+MAX_CONTEXT_CHUNKS = 10
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -26,11 +27,15 @@ TModel = TypeVar("TModel", bound=BaseModel)
 def _format_dedup_chunks(
     chunks: list[dict],
     seen_chunk_ids: set[str],
+    *,
+    max_chunks: int = MAX_CONTEXT_CHUNKS,
 ) -> tuple[str, int]:
-    """Format unseen chunks and update seen_chunk_ids in place."""
+    """Format up to `max_chunks` unseen chunks and update seen_chunk_ids in place."""
     lines: list[str] = []
     added = 0
     for c in chunks:
+        if added >= max_chunks:
+            break
         cid = f"{c['file_path']}:{c.get('chunk_index', c.get('start_line', 0))}"
         if cid in seen_chunk_ids:
             continue
@@ -51,27 +56,16 @@ async def retrieve_code_context(
     mcp_url: str = MCP_URL,
     repo: str = CODE_RAG_REPO,
     limit: int = 4,
+    max_chunks: int = MAX_CONTEXT_CHUNKS,
 ) -> tuple[str, list[str], int]:
-    """Fetch deduplicated code chunks from Code RAG with a max_retrievals circuit breaker."""
+    """Fetch up to `max_chunks` deduplicated code chunks from Code RAG."""
     if retrieval_attempts >= MAX_RETRIEVALS:
         return "", [], 0
 
-    sections: list[str] = []
+    raw_candidates: list[dict] = []
     executed_queries: list[str] = []
-    total_added = 0
 
     async with Client(mcp_url) as mcp:
-        # Hop 2+: fetch full chunks for explicit follow-up files first
-        for fpath in follow_up_files:
-            res = await mcp.call_tool(
-                "get_file_chunks",
-                {"file_path": fpath, "repo": repo},
-            )
-            formatted, added = _format_dedup_chunks(res.data or [], seen_chunk_ids)
-            if formatted:
-                sections.append(formatted)
-                total_added += added
-
         for q in queries:
             q_clean = q.strip()
             if not q_clean:
@@ -81,12 +75,26 @@ async def retrieve_code_context(
                 {"query": q_clean, "repo": repo, "limit": limit},
             )
             executed_queries.append(q_clean)
-            formatted, added = _format_dedup_chunks(res.data or [], seen_chunk_ids)
-            if formatted:
-                sections.append(formatted)
-                total_added += added
+            raw_candidates.extend(res.data or [])
 
-    return "\n\n".join(sections), executed_queries, total_added
+        # Sort semantic search hits by similarity descending before adding file chunks
+        raw_candidates.sort(key=lambda c: float(c.get("similarity", 0.0)), reverse=True)
+
+        for fpath in follow_up_files:
+            if len(raw_candidates) >= max_chunks * 2:
+                break
+            res = await mcp.call_tool(
+                "get_file_chunks",
+                {"file_path": fpath, "repo": repo},
+            )
+            raw_candidates.extend(res.data or [])
+
+    formatted, total_added = _format_dedup_chunks(
+        raw_candidates,
+        seen_chunk_ids,
+        max_chunks=max_chunks,
+    )
+    return formatted, executed_queries, total_added
 
 
 def _extract_usage(response: object) -> dict[str, int]:
@@ -106,24 +114,31 @@ def call_gemini_structured(
     *,
     model: str = GEMINI_MODEL,
     temperature: float = 0.1,
-    max_retries: int = 4,
+    max_retries: int = 6,
+    system_instruction: str | None = None,
 ) -> tuple[TModel, dict[str, int]]:
     """Call Gemini with prefix-first prompt layout, cache telemetry, and 429/503 backoff."""
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f"{system_prefix.strip()}\n\n{dynamic_content.strip()}"
+    if system_instruction is not None:
+        contents = f"{system_prefix.strip()}\n\n{dynamic_content.strip()}" if system_prefix.strip() else dynamic_content.strip()
+    else:
+        contents = f"{system_prefix.strip()}\n\n{dynamic_content.strip()}"
 
-    delay = 2.0
+    delay = 3.0
     last_exc: Exception | None = None
     for attempt in range(max_retries):
         try:
+            config_kwargs: dict = {
+                "response_mime_type": "application/json",
+                "response_schema": response_schema,
+                "temperature": temperature,
+            }
+            if system_instruction is not None:
+                config_kwargs["system_instruction"] = system_instruction
             response = client.models.generate_content(
                 model=model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=response_schema,
-                    temperature=temperature,
-                ),
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
             )
             usage = _extract_usage(response)
             return response_schema.model_validate_json(response.text), usage
@@ -150,6 +165,7 @@ async def call_gemini_structured_async(
     *,
     model: str = GEMINI_MODEL,
     temperature: float = 0.1,
+    system_instruction: str | None = None,
 ) -> tuple[TModel, dict[str, int]]:
     return await asyncio.to_thread(
         call_gemini_structured,
@@ -158,4 +174,5 @@ async def call_gemini_structured_async(
         response_schema,
         model=model,
         temperature=temperature,
+        system_instruction=system_instruction,
     )
