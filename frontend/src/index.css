@@ -3,7 +3,7 @@
 :root {
   --accent: #E85D2A;
   --accent-hover: #F06D3D;
-  --accent-soft: rgba(232, 93, 42, 0.10);
+  --accent-soft: rgba(232, 93, 42, 0.08);
   --accent-border: rgba(232, 93, 42, 0.45);
   --accent-glow: rgba(232, 93, 42, 0.25);
   --accent-text: #FF8A5B;
@@ -23,6 +23,27 @@ body {
   font-family: "DotGothic16", "JetBrains Mono", monospace;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.04em;
+}
+
+.dag-dot-grid {
+  background-color: #0B0D10;
+  background-image: radial-gradient(#1A1F26 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+@keyframes traceSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.trace-entry-animate {
+  animation: traceSlideIn 220ms ease-out forwards;
 }
 
 /* Subtle matte dark scrollbar */

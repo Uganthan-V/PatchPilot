@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 const API_BASE = "http://127.0.0.1:8000";
 
-type NodeStatus = "idle" | "active" | "done" | "skipped" | "error";
+type WorkflowStage = "intake" | "execution";
+type NodeStatus = "idle" | "active" | "retrying" | "done" | "skipped" | "error";
 
 interface Preset {
   id: string;
@@ -81,7 +82,6 @@ function buildInitialNodeStates(): Record<GraphNodeId, NodeStatus> {
 
 function estimateRunCost(promptTokens: number, cachedTokens: number, outputTokens: number): string {
   const uncachedPrompt = Math.max(0, promptTokens - cachedTokens);
-  // Approximate Gemini Flash-Lite pricing per 1M tokens ($0.10/1M in, $0.025/1M cached, $0.40/1M out)
   const cost =
     (uncachedPrompt * 0.10 + cachedTokens * 0.025 + outputTokens * 0.40) / 1_000_000;
   return `$${cost.toFixed(4)}`;
@@ -92,7 +92,7 @@ function DiffViewer({ diff }: { diff: string }) {
   const lines = diff.split("\n");
   return (
     <div className="rounded border border-[#1C1F24] bg-[#0B0D10] overflow-hidden">
-      <div className="max-h-80 overflow-y-auto font-mono text-[11.5px] leading-5">
+      <div className="max-h-[420px] overflow-y-auto font-mono text-[11.5px] leading-5">
         {lines.map((line, idx) => {
           let rowCls = "text-slate-300";
           if (line.startsWith("+") && !line.startsWith("+++")) {
@@ -118,100 +118,124 @@ function DiffViewer({ diff }: { diff: string }) {
   );
 }
 
-interface DagNodeCardProps {
-  label: string;
-  sublabel?: string;
+interface OmaNodeCardProps {
+  stepTag: string;
+  title: string;
+  toolLabel: string;
   status: NodeStatus;
   durationSec?: number;
-  badgeText?: string;
+  retryCount?: number;
 }
 
-function DagNodeCard({ label, sublabel, status, durationSec, badgeText }: DagNodeCardProps) {
+function OmaNodeCard({
+  stepTag,
+  title,
+  toolLabel,
+  status,
+  durationSec,
+  retryCount = 0,
+}: OmaNodeCardProps) {
   const isActive = status === "active";
+  const isRetrying = status === "retrying";
   const isDone = status === "done";
   const isSkipped = status === "skipped";
   const isError = status === "error";
 
-  let borderStyle: React.CSSProperties = { borderColor: "#1C1F24", backgroundColor: "#111317" };
-  let titleCls = "text-slate-200";
-
-  if (isActive) {
-    borderStyle = {
-      borderColor: "var(--accent)",
-      backgroundColor: "var(--accent-soft)",
-      boxShadow: "0 0 18px var(--accent-glow)",
-    };
-    titleCls = "text-white";
+  let cardClasses = "border-[#242932] bg-[#111317]";
+  if (isActive || isRetrying) {
+    cardClasses =
+      "border-[#E85D2A] bg-[#151210] shadow-[0_0_20px_rgba(232,93,42,0.22)]";
   } else if (isDone) {
-    borderStyle = {
-      borderColor: "rgba(34, 197, 94, 0.45)",
-      backgroundColor: "rgba(34, 197, 94, 0.06)",
-    };
-    titleCls = "text-[#86EFAC]";
+    cardClasses = "border-[#22C55E]/40 bg-[#101613]";
   } else if (isError) {
-    borderStyle = {
-      borderColor: "rgba(244, 63, 94, 0.5)",
-      backgroundColor: "rgba(244, 63, 94, 0.08)",
-    };
-    titleCls = "text-rose-300";
+    cardClasses = "border-rose-500/50 bg-[#171013]";
   } else if (isSkipped) {
-    borderStyle = {
-      borderColor: "#1C1F24",
-      backgroundColor: "#0B0D10",
-      borderStyle: "dashed",
-    };
-    titleCls = "text-slate-500";
+    cardClasses = "border-dashed border-[#1C1F24] bg-[#0B0D10]/80 opacity-65";
   }
 
   return (
     <div
-      style={borderStyle}
-      className={`relative rounded border px-2.5 py-2 text-center transition-all ${
-        isActive ? "animate-pulse" : ""
-      }`}
+      className={`relative z-10 rounded-md border px-3 py-2.5 transition-all duration-200 ${cardClasses}`}
     >
-      <div className="flex items-center justify-center gap-1.5 mb-0.5">
-        {isDone && (
-          <span className="inline-block h-2 w-2 rounded-full bg-[#22C55E]" />
-        )}
-        {isActive && (
-          <span
-            className="inline-block h-2 w-2 rounded-full"
-            style={{ backgroundColor: "var(--accent)" }}
-          />
-        )}
-        {isSkipped && <span className="inline-block h-1.5 w-1.5 rounded-full bg-slate-600" />}
-        {!isDone && !isActive && !isSkipped && (
-          <span className="inline-block h-1.5 w-1.5 rounded-full bg-slate-700" />
-        )}
-        <span className={`text-[11px] font-medium leading-tight ${titleCls}`}>{label}</span>
-      </div>
-
-      <div className="font-mono text-[10px] text-slate-500">
-        {durationSec !== undefined
-          ? `${durationSec.toFixed(1)}s`
-          : isSkipped
-          ? "SKIPPED"
-          : sublabel || "ready"}
-      </div>
-
-      {badgeText && (
-        <span
-          style={{
-            backgroundColor: "var(--accent-soft)",
-            borderColor: "var(--accent-border)",
-            color: "var(--accent-text)",
-          }}
-          className="mt-1 inline-block rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-medium"
-        >
-          {badgeText}
+      {/* Top Row: Step Tag + Status Pill */}
+      <div className="flex items-center justify-between gap-2 mb-1.5">
+        <span className="font-mono text-[9.5px] font-medium tracking-wider text-slate-400">
+          {stepTag}
         </span>
-      )}
+
+        {isActive && (
+          <span className="inline-flex items-center gap-1 rounded border border-[#E85D2A]/50 bg-[#E85D2A]/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-[#FF8A5B]">
+            <svg
+              className="h-2.5 w-2.5 animate-spin text-[#E85D2A]"
+              viewBox="0 0 24 24"
+              fill="none"
+            >
+              <circle
+                className="opacity-25"
+                cx="12"
+                cy="12"
+                r="10"
+                stroke="currentColor"
+                strokeWidth="3.5"
+              />
+              <path
+                className="opacity-90"
+                fill="currentColor"
+                d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z"
+              />
+            </svg>
+            RUNNING
+          </span>
+        )}
+
+        {isRetrying && (
+          <span className="inline-flex items-center gap-1 rounded border border-[#E85D2A]/55 bg-[#E85D2A]/20 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-[#FF8A5B]">
+            <span>↻</span>
+            RETRY {Math.max(1, retryCount)}/3
+          </span>
+        )}
+
+        {isDone && (
+          <span className="inline-flex items-center gap-1 rounded border border-[#22C55E]/40 bg-[#22C55E]/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-[#4ADE80]">
+            <span className="flex h-3 w-3 items-center justify-center rounded-full bg-[#22C55E] text-[8px] font-bold text-white">
+              ✓
+            </span>
+            COMPLETED
+          </span>
+        )}
+
+        {isSkipped && (
+          <span className="inline-flex items-center gap-1 rounded border border-[#242932] bg-[#0B0D10] px-1.5 py-0.5 font-mono text-[9px] text-slate-500">
+            SKIPPED
+          </span>
+        )}
+
+        {status === "idle" && (
+          <span className="inline-flex items-center gap-1 rounded border border-[#242932] bg-[#0B0D10] px-1.5 py-0.5 font-mono text-[9px] text-slate-500">
+            <span>○</span>
+            READY
+          </span>
+        )}
+      </div>
+
+      {/* Middle: Bold White Node Title */}
+      <div className="text-[12.5px] font-semibold leading-snug text-white">
+        {title}
+      </div>
+
+      {/* Bottom: Micro-metadata Footer */}
+      <div className="mt-2 flex items-center justify-between font-mono text-[9.5px] text-slate-500">
+        <span className="truncate pr-2">{toolLabel}</span>
+        <span className="shrink-0 text-slate-400">
+          {durationSec !== undefined ? `${durationSec.toFixed(1)}s` : isSkipped ? "—" : "0.0s"}
+        </span>
+      </div>
     </div>
   );
 }
 
 export function App() {
+  const [stage, setStage] = useState<WorkflowStage>("intake");
   const [presets, setPresets] = useState<Preset[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState<string>("");
   const [incidentText, setIncidentText] = useState<string>("");
@@ -222,6 +246,7 @@ export function App() {
   });
 
   const [isRunning, setIsRunning] = useState(false);
+  const [traceFrozen, setTraceFrozen] = useState(false);
   const [runId, setRunId] = useState<string>("");
   const [nodeStates, setNodeStates] = useState<Record<GraphNodeId, NodeStatus>>(
     buildInitialNodeStates
@@ -236,6 +261,7 @@ export function App() {
   const [completeData, setCompleteData] = useState<CompletePayload | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [chunksExpanded, setChunksExpanded] = useState(false);
+  const [copiedDiff, setCopiedDiff] = useState(false);
 
   const [isPublishing, setIsPublishing] = useState(false);
   const [publishedUrl, setPublishedUrl] = useState("");
@@ -244,6 +270,8 @@ export function App() {
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const runStartRef = useRef<number>(0);
+  const traceContainerRef = useRef<HTMLDivElement | null>(null);
+  const resultSectionRef = useRef<HTMLDivElement | null>(null);
 
   async function refreshHealth() {
     try {
@@ -281,6 +309,26 @@ export function App() {
     };
   }, []);
 
+  // Auto-scroll right trace sidebar only while running & not frozen
+  useEffect(() => {
+    if (!traceFrozen && isRunning && traceContainerRef.current) {
+      traceContainerRef.current.scrollTop = traceContainerRef.current.scrollHeight;
+    }
+  }, [traceLog, isRunning, traceFrozen]);
+
+  // Smoothly auto-scroll left main column to Result & Diff when complete arrives
+  useEffect(() => {
+    if (completeData && resultSectionRef.current) {
+      const timer = setTimeout(() => {
+        resultSectionRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "start",
+        });
+      }, 150);
+      return () => clearTimeout(timer);
+    }
+  }, [completeData]);
+
   const cachePct = useMemo(() => {
     if (!promptTokens) return "0%";
     return `${((cachedTokens / promptTokens) * 100).toFixed(1)}%`;
@@ -291,21 +339,35 @@ export function App() {
     [promptTokens, cachedTokens, outputTokens]
   );
 
+  const incidentLines = useMemo(() => {
+    const count = Math.max(4, incidentText.split("\n").length);
+    return Array.from({ length: count }, (_, i) => i + 1);
+  }, [incidentText]);
+
   function selectPreset(preset: Preset) {
     setSelectedPresetId(preset.id);
     setIncidentText(preset.incident_text);
+  }
+
+  function handleBackToTriggers() {
+    eventSourceRef.current?.close();
+    setIsRunning(false);
+    setStage("intake");
   }
 
   async function handleRun() {
     if (!incidentText.trim() || isRunning) return;
     eventSourceRef.current?.close();
 
+    setStage("execution");
     setIsRunning(true);
+    setTraceFrozen(false);
     setErrorMsg("");
     setCompleteData(null);
     setPublishedUrl("");
     setPublishNote("");
     setPublishError("");
+    setCopiedDiff(false);
     setTraceLog([]);
     setPatchAttempts(0);
     setPromptTokens(0);
@@ -321,7 +383,6 @@ export function App() {
     runStartRef.current = performance.now();
 
     try {
-      // Always run safely in dry-run mode first; posting happens explicitly via bottom button
       const res = await fetch(`${API_BASE}/api/triage`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -374,6 +435,7 @@ export function App() {
               } else if (data.patch_attempts >= 3) {
                 next.emit_human_escalation = "active";
               } else {
+                next.validate_and_test = "retrying";
                 next.generate_patch = "active";
               }
             }
@@ -388,6 +450,7 @@ export function App() {
           setCachedTokens(payload.total_cached_tokens || 0);
           setOutputTokens(payload.total_output_tokens || 0);
           setElapsedSec((performance.now() - runStartRef.current) / 1000);
+          setTraceFrozen(true);
 
           setNodeStates((prev) => {
             const next = { ...prev };
@@ -426,17 +489,20 @@ export function App() {
           es.close();
         } else if (data.type === "error") {
           setErrorMsg(data.detail || "Workflow error");
+          setTraceFrozen(true);
           setIsRunning(false);
           es.close();
         }
       };
 
       es.onerror = () => {
+        setTraceFrozen(true);
         setIsRunning(false);
         es.close();
       };
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+      setTraceFrozen(true);
       setIsRunning(false);
     }
   }
@@ -470,6 +536,15 @@ export function App() {
     }
   }
 
+  function handleCopyPatch() {
+    const textToCopy = completeData?.unified_diff || completeData?.report_text || "";
+    if (!textToCopy) return;
+    navigator.clipboard.writeText(textToCopy).then(() => {
+      setCopiedDiff(true);
+      setTimeout(() => setCopiedDiff(false), 1800);
+    });
+  }
+
   const canPostToGitHub =
     !isRunning &&
     completeData !== null &&
@@ -493,14 +568,12 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[#090A0C] text-[#F3F4F6]">
-      {/* Top Header Bar */}
+      {/* 1. Persistent Global Top Bar */}
       <header className="border-b border-[#1C1F24] bg-[#0B0D10]/95 backdrop-blur">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-5 py-3.5">
+        <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-4 px-5 py-3">
+          {/* Left Brand */}
           <div className="flex items-center gap-3">
-            <div
-              style={{ backgroundColor: "var(--accent)" }}
-              className="flex h-9 w-9 items-center justify-center rounded-md text-sm font-bold text-black shadow-sm"
-            >
+            <div className="flex h-9 w-9 items-center justify-center rounded-md bg-[#E85D2A] text-sm font-bold text-black shadow-sm">
               PP
             </div>
             <div>
@@ -513,7 +586,38 @@ export function App() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          {/* Center Stage Breadcrumb Pill */}
+          <div className="flex items-center gap-2 rounded-md border border-[#1C1F24] bg-[#111317] p-1 font-mono text-[11px]">
+            <button
+              type="button"
+              onClick={handleBackToTriggers}
+              className={`rounded px-2.5 py-1 transition ${
+                stage === "intake"
+                  ? "bg-[#E85D2A]/15 text-[#FF8A5B] border border-[#E85D2A]/45 font-semibold"
+                  : "text-slate-400 hover:text-white border border-transparent"
+              }`}
+            >
+              {stage === "execution" ? "← Back to Triggers" : "[ 01 INCIDENT INTAKE ]"}
+            </button>
+            <span className="text-slate-600">→</span>
+            <button
+              type="button"
+              disabled={!runId && stage === "intake"}
+              onClick={() => {
+                if (runId || completeData || isRunning) setStage("execution");
+              }}
+              className={`rounded px-2.5 py-1 transition ${
+                stage === "execution"
+                  ? "bg-[#E85D2A]/15 text-[#FF8A5B] border border-[#E85D2A]/45 font-semibold"
+                  : "text-slate-500 border border-transparent disabled:opacity-50"
+              }`}
+            >
+              [ 02 LIVE EXECUTION &amp; PATCH ]
+            </button>
+          </div>
+
+          {/* Right Health Pills */}
+          <div className="flex flex-wrap items-center gap-2">
             {(
               [
                 ["FastAPI", health.fastapi],
@@ -539,6 +643,7 @@ export function App() {
             ))}
 
             <button
+              type="button"
               onClick={refreshHealth}
               className="rounded border border-[#1C1F24] bg-[#111317] px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:border-slate-600 transition"
               title="Refresh service health"
@@ -549,17 +654,17 @@ export function App() {
         </div>
       </header>
 
-      {/* Main 2-Column Layout */}
-      <main className="mx-auto grid max-w-[1440px] grid-cols-1 gap-5 px-5 py-5 lg:grid-cols-12">
-        {/* Left Column (~35% = 4 cols) */}
-        <section className="space-y-5 lg:col-span-4">
-          {/* 01 · SIMULATED CRASH TRIGGERS */}
-          <div>
-            <div className="mb-2.5 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-slate-400">
+      {/* STAGE 1: Centered Spacious Incident Intake */}
+      {stage === "intake" && (
+        <main className="mx-auto max-w-[1120px] px-6 py-8 space-y-7">
+          {/* 01 · SIMULATED CRASH TRIGGERS (2x2 Grid) */}
+          <section>
+            <div className="mb-3 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-slate-400">
               <span>01 · SIMULATED CRASH TRIGGERS</span>
-              <span className="text-slate-500">{presets.length} loaded</span>
+              <span className="text-slate-500">{presets.length} presets ready</span>
             </div>
-            <div className="space-y-2.5">
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {presets.map((preset) => {
                 const isSelected = selectedPresetId === preset.id;
                 const isCodeBug = preset.expected_category === "code_bug";
@@ -568,374 +673,483 @@ export function App() {
                     key={preset.id}
                     type="button"
                     onClick={() => selectPreset(preset)}
-                    style={
+                    className={`rounded-md p-4 text-left transition ${
                       isSelected
-                        ? {
-                            borderColor: "var(--accent)",
-                            backgroundColor: "var(--accent-soft)",
-                          }
-                        : undefined
-                    }
-                    className={`w-full rounded border p-3.5 text-left transition ${
-                      isSelected
-                        ? ""
-                        : "border-[#1C1F24] bg-[#111317] hover:border-[#2C313A]"
+                        ? "border-[1.5px] border-[#E85D2A] bg-[#E85D2A]/[0.06]"
+                        : "border border-[#1C1F24] bg-[#111317] hover:border-[#2C313A]"
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2.5">
-                      <span className="text-[13px] font-medium leading-snug text-slate-100">
+                    <div className="flex items-start justify-between gap-3">
+                      <span className="text-[14px] font-semibold leading-snug text-white">
                         {preset.title}
                       </span>
                       <span
-                        style={
-                          isCodeBug
-                            ? {
-                                backgroundColor: "var(--accent-soft)",
-                                borderColor: "var(--accent-border)",
-                                color: "var(--accent-text)",
-                              }
-                            : undefined
-                        }
                         className={`shrink-0 rounded border px-2 py-0.5 font-mono text-[10px] ${
                           isCodeBug
-                            ? ""
+                            ? "border-[#E85D2A]/45 bg-[#E85D2A]/12 text-[#FF8A5B]"
                             : "border-sky-500/35 bg-sky-500/10 text-sky-300"
                         }`}
                       >
                         {preset.badge}
                       </span>
                     </div>
-                    <p className="mt-1.5 text-[11.5px] leading-relaxed text-slate-400">
+                    <p className="mt-2 text-[12.5px] leading-relaxed text-slate-400">
                       {preset.description}
                     </p>
                   </button>
                 );
               })}
             </div>
-          </div>
+          </section>
 
           {/* 02 · CUSTOM STACK TRACE / INCIDENT */}
-          <div>
-            <div className="mb-2.5 font-mono text-[11px] uppercase tracking-wider text-slate-400">
+          <section>
+            <div className="mb-3 font-mono text-[11px] uppercase tracking-wider text-slate-400">
               02 · CUSTOM STACK TRACE / INCIDENT
             </div>
-            <div className="rounded border border-[#1C1F24] bg-[#111317] p-3">
-              <textarea
-                rows={5}
-                value={incidentText}
-                onChange={(e) => setIncidentText(e.target.value)}
-                placeholder="Paste stack trace, TypeError, or API error..."
-                className="w-full rounded border border-[#1C1F24] bg-[#0B0D10] p-3 font-mono text-[12px] leading-relaxed text-slate-200 placeholder-slate-600 focus:outline-none"
-                style={{
-                  borderColor: incidentText ? "#252932" : "#1C1F24",
-                }}
-              />
-              <button
-                type="button"
-                disabled={isRunning || !incidentText.trim()}
-                onClick={handleRun}
-                style={
-                  isRunning || !incidentText.trim()
-                    ? undefined
-                    : { backgroundColor: "var(--accent)" }
-                }
-                className="mt-3 flex w-full items-center justify-center gap-2 rounded py-2.5 text-[13px] font-semibold text-black transition disabled:cursor-not-allowed disabled:bg-[#1C1F24] disabled:text-slate-500"
-              >
-                {isRunning ? "Running PatchPilot..." : "▶ Run PatchPilot"}
-              </button>
-            </div>
-          </div>
-        </section>
+            <div className="rounded-md border border-[#1C1F24] bg-[#111317] p-4">
+              <div className="flex rounded border border-[#1C1F24] bg-[#0B0D10] overflow-hidden">
+                <div className="select-none border-r border-[#1C1F24] bg-[#090A0C] px-3 py-3 text-right font-mono text-[12px] leading-6 text-slate-600">
+                  {incidentLines.map((n) => (
+                    <div key={n}>{n}</div>
+                  ))}
+                </div>
+                <textarea
+                  value={incidentText}
+                  onChange={(e) => setIncidentText(e.target.value)}
+                  placeholder="Paste stack trace, TypeError, or API error..."
+                  className="min-h-[140px] w-full resize-y bg-transparent p-3 font-mono text-[12.5px] leading-6 text-slate-200 placeholder-slate-600 focus:outline-none"
+                />
+              </div>
 
-        {/* Right Column (~65% = 8 cols) */}
-        <section className="space-y-4 lg:col-span-8">
-          {/* Top 5-Cell KPI Strip */}
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
-            <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2.5">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                PROMPT TOKENS
-              </div>
-              <div className="font-dot mt-1 text-2xl text-white">
-                {promptTokens.toLocaleString()}
-              </div>
-              <div className="font-mono text-[10px] text-slate-500">{cachePct} cached</div>
-            </div>
-
-            <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2.5">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                OUTPUT TOKENS
-              </div>
-              <div className="font-dot mt-1 text-2xl text-white">
-                {outputTokens.toLocaleString()}
-              </div>
-              <div className="font-mono text-[10px] text-slate-500">gemini-3.5-flash-lite</div>
-            </div>
-
-            <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2.5">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                TDD ATTEMPTS
-              </div>
-              <div
-                className="font-dot mt-1 text-2xl"
-                style={{ color: "var(--accent)" }}
-              >
-                {patchAttempts} / 3
-              </div>
-              <div className="mt-1 flex items-center gap-1 font-mono text-[10px]">
-                {[1, 2, 3].map((slot) => (
-                  <span
-                    key={slot}
-                    className="inline-block h-2.5 w-2.5 rounded-[2px] border"
-                    style={
-                      slot <= patchAttempts
-                        ? {
-                            backgroundColor: "var(--accent)",
-                            borderColor: "var(--accent)",
-                          }
-                        : {
-                            backgroundColor: "#0B0D10",
-                            borderColor: "#2C313A",
-                          }
-                    }
-                  />
-                ))}
-              </div>
-            </div>
-
-            <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2.5">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                EST. RUN COST
-              </div>
-              <div className="font-dot mt-1 text-2xl text-white">{estCost}</div>
-              <div className="font-mono text-[10px] text-slate-500">API token billing</div>
-            </div>
-
-            <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2.5">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                RUN STATUS
-              </div>
-              <div className="mt-1.5">
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-medium ${
-                    isPrReady
-                      ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#4ADE80]"
-                      : isOpsReport
-                      ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
-                      : isHumanReview
-                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                      : isRunning
-                      ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
-                      : "border-[#1C1F24] bg-[#0B0D10] text-slate-400"
-                  }`}
+              <div className="mt-4 flex items-center justify-between gap-4">
+                <span className="font-mono text-[11px] text-slate-500">
+                  Runs safely in offline Docker dry-run mode first. Publish to GitHub only after review.
+                </span>
+                <button
+                  type="button"
+                  disabled={!incidentText.trim() || isRunning}
+                  onClick={handleRun}
+                  className="shrink-0 rounded bg-[#E85D2A] px-7 py-3 text-[13.5px] font-semibold text-black shadow-sm transition hover:bg-[#F06D3D] disabled:cursor-not-allowed disabled:bg-[#1C1F24] disabled:text-slate-500"
                 >
-                  <span className="h-1.5 w-1.5 rounded-full bg-current" />
-                  {statusPillText}
-                </span>
-              </div>
-              <div className="font-mono mt-1 text-[10px] text-slate-500">
-                {elapsedSec !== null ? `${elapsedSec.toFixed(1)}s` : isRunning ? "streaming..." : "—"}
+                  ▶ Run PatchPilot
+                </button>
               </div>
             </div>
-          </div>
+          </section>
+        </main>
+      )}
 
-          {/* 03 · LIVE LANGGRAPH EXECUTION STREAM (Non-linear Cyclical DAG) */}
-          <div className="rounded border border-[#1C1F24] bg-[#111317] p-4">
-            <div className="mb-3 flex items-center justify-between">
-              <span className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
-                03 · LIVE LANGGRAPH EXECUTION STREAM
-              </span>
-              <span className="font-mono text-[10px] text-slate-500">
-                Cyclical StateGraph · Conditional Routing & Reflexion Loop
-              </span>
-            </div>
-
-            <div className="relative overflow-x-auto rounded border border-[#1C1F24] bg-[#0B0D10] p-4">
-              {/* SVG Connector Layer behind DAG nodes */}
-              <div className="min-w-[680px]">
-                {/* Loopback arc label above Row 1 */}
-                <div className="mb-1.5 grid grid-cols-12 items-center">
-                  <div className="col-span-3" />
-                  <div className="col-span-6 flex items-center justify-center">
-                    <span className="rounded border border-[#1C1F24] bg-[#111317] px-2 py-0.5 font-mono text-[9.5px] text-slate-400">
-                      ↺ needs_more_context (&lt; 2 hops)
-                    </span>
-                  </div>
-                  <div className="col-span-3" />
+      {/* STAGE 2: Sticky KPI Ribbon + 65/35 Split Execution Workspace */}
+      {stage === "execution" && (
+        <>
+          {/* Sticky Top Telemetry Bar */}
+          <div className="sticky top-0 z-30 border-b border-[#1C1F24] bg-[#090A0C]/95 backdrop-blur">
+            <div className="mx-auto grid max-w-[1480px] grid-cols-2 gap-2.5 px-5 py-3 sm:grid-cols-5">
+              <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
+                  PROMPT TOKENS
                 </div>
-
-                {/* Row 1: Parse -> Retrieve -> Classify -> Ops Branch -> Publisher */}
-                <div className="grid grid-cols-12 items-center gap-2">
-                  <div className="col-span-2">
-                    <DagNodeCard
-                      label="Parse Incident"
-                      status={nodeStates.parse_incident}
-                      durationSec={nodeDurations.parse_incident}
-                    />
-                  </div>
-                  <div className="col-span-1 text-center font-mono text-xs text-slate-600">→</div>
-                  <div className="col-span-2">
-                    <DagNodeCard
-                      label="Retrieve Code RAG"
-                      status={nodeStates.retrieve_code}
-                      durationSec={nodeDurations.retrieve_code}
-                    />
-                  </div>
-                  <div className="col-span-1 text-center font-mono text-xs text-slate-600">→</div>
-                  <div className="col-span-2">
-                    <DagNodeCard
-                      label="Classify Gate"
-                      status={nodeStates.classify_incident}
-                      durationSec={nodeDurations.classify_incident}
-                    />
-                  </div>
-                  <div className="col-span-1 text-center font-mono text-[10px] text-sky-400/80">
-                    ─ ops ─▶
-                  </div>
-                  <div className="col-span-3 grid grid-cols-2 gap-2">
-                    <DagNodeCard
-                      label="Ops Report"
-                      status={nodeStates.emit_ops_report}
-                      durationSec={nodeDurations.emit_ops_report}
-                    />
-                    <DagNodeCard
-                      label="GitHub Post"
-                      sublabel={publishedUrl ? "posted" : "bottom action"}
-                      status={nodeStates.github_publisher}
-                    />
-                  </div>
+                <div className="font-dot mt-0.5 text-2xl text-white">
+                  {promptTokens.toLocaleString()}
                 </div>
+                <div className="font-mono text-[10px] text-slate-500">{cachePct} cached</div>
+              </div>
 
-                {/* Branch Connector Row */}
-                <div className="my-2 grid grid-cols-12 items-center font-mono text-[10px]">
-                  <div className="col-span-6" />
-                  <div
-                    className="col-span-2 text-center"
-                    style={{ color: "var(--accent-text)" }}
-                  >
-                    ↓ code_bug
-                  </div>
-                  <div className="col-span-4 text-center text-slate-500">
-                    ↺ reflexion retry (&lt; 3) · ↑ publish on approve
-                  </div>
+              <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
+                  OUTPUT TOKENS
                 </div>
-
-                {/* Row 2: Cyclical Patch Loop -> Emit Report / Human Review */}
-                <div className="grid grid-cols-12 items-center gap-2">
-                  <div className="col-span-3 flex items-center justify-end pr-2 font-mono text-[10px] text-slate-500">
-                    <span className="rounded border border-[#1C1F24] bg-[#111317] px-2 py-1">
-                      TDD Reflexion Loop
-                    </span>
-                  </div>
-                  <div className="col-span-3">
-                    <DagNodeCard
-                      label="Generate Patch"
-                      status={nodeStates.generate_patch}
-                      durationSec={nodeDurations.generate_patch}
-                    />
-                  </div>
-                  <div className="col-span-1 text-center font-mono text-xs text-slate-500">
-                    ⇄
-                  </div>
-                  <div className="col-span-3">
-                    <DagNodeCard
-                      label="Guardrails & Docker TDD"
-                      status={nodeStates.validate_and_test}
-                      durationSec={nodeDurations.validate_and_test}
-                      badgeText={patchAttempts > 0 ? `${patchAttempts} attempt${patchAttempts > 1 ? "s" : ""}` : undefined}
-                    />
-                  </div>
-                  <div className="col-span-2 space-y-1.5">
-                    <DagNodeCard
-                      label="Emit PR Report"
-                      status={nodeStates.emit_pr_ready_summary}
-                      durationSec={nodeDurations.emit_pr_ready_summary}
-                    />
-                    <DagNodeCard
-                      label="Human Review"
-                      status={nodeStates.emit_human_escalation}
-                      durationSec={nodeDurations.emit_human_escalation}
-                    />
-                  </div>
+                <div className="font-dot mt-0.5 text-2xl text-white">
+                  {outputTokens.toLocaleString()}
+                </div>
+                <div className="font-mono text-[10px] text-slate-500">
+                  gemini-3.5-flash-lite
                 </div>
               </div>
-            </div>
-          </div>
 
-          {errorMsg && (
-            <div className="rounded border border-rose-500/40 bg-rose-500/10 p-3 font-mono text-xs text-rose-300">
-              Error: {errorMsg}
-            </div>
-          )}
+              <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
+                  TDD ATTEMPTS
+                </div>
+                <div className="font-dot mt-0.5 text-2xl text-[#E85D2A]">
+                  {patchAttempts} / 3
+                </div>
+                <div className="mt-1 flex items-center gap-1">
+                  {[1, 2, 3].map((slot) => (
+                    <span
+                      key={slot}
+                      className={`inline-block h-2.5 w-2.5 rounded-[2px] border ${
+                        slot <= patchAttempts
+                          ? "border-[#E85D2A] bg-[#E85D2A]"
+                          : "border-[#2C313A] bg-[#0B0D10]"
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
 
-          {/* Result & Unified Diff Card + Bottom Post Action Button */}
-          <div className="rounded border border-[#1C1F24] bg-[#111317] p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span className="font-mono text-xs font-semibold uppercase tracking-wide text-white">
-                  STATUS:{" "}
+              <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
+                  EST. RUN COST
+                </div>
+                <div className="font-dot mt-0.5 text-2xl text-white">{estCost}</div>
+                <div className="font-mono text-[10px] text-slate-500">API token billing</div>
+              </div>
+
+              <div className="rounded border border-[#1C1F24] bg-[#111317] px-3.5 py-2">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
+                  RUN STATUS
+                </div>
+                <div className="mt-1">
                   <span
-                    className={
+                    className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
                       isPrReady
-                        ? "text-[#4ADE80]"
+                        ? "border-[#22C55E]/45 bg-[#22C55E]/15 text-[#4ADE80] shadow-[0_0_12px_rgba(34,197,94,0.25)]"
                         : isOpsReport
-                        ? "text-sky-300"
+                        ? "border-sky-500/45 bg-sky-500/15 text-sky-300"
                         : isHumanReview
-                        ? "text-rose-300"
-                        : "text-slate-400"
-                    }
+                        ? "border-rose-500/45 bg-rose-500/15 text-rose-300"
+                        : isRunning
+                        ? "border-amber-500/45 bg-amber-500/15 text-amber-300 animate-pulse"
+                        : "border-[#1C1F24] bg-[#0B0D10] text-slate-400"
+                    }`}
                   >
-                    {completeData ? completeData.status : "awaiting run"}
+                    <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                    {statusPillText}
                   </span>
-                </span>
-                {completeData && isPrReady && (
-                  <span className="rounded border border-[#1C1F24] bg-[#0B0D10] px-2 py-0.5 font-mono text-[10.5px] text-slate-300">
-                    fix/triage-{completeData.run_id.slice(0, 8)} · Dry-run verified
-                  </span>
-                )}
+                </div>
+                <div className="font-mono mt-1 text-[10px] text-slate-500">
+                  {elapsedSec !== null
+                    ? `${elapsedSec.toFixed(1)}s`
+                    : isRunning
+                    ? "streaming..."
+                    : "—"}
+                </div>
               </div>
             </div>
+          </div>
 
-            {completeData ? (
-              <>
-                {completeData.root_cause && (
-                  <div className="rounded border border-[#1C1F24] bg-[#0B0D10] px-3 py-2.5 text-[12.5px] text-slate-200">
-                    <span className="font-mono text-[11px] font-semibold text-slate-400">
-                      Root Cause:{" "}
-                    </span>
-                    {completeData.root_cause}
+          {/* Main 65/35 Split Workspace */}
+          <main className="mx-auto grid max-w-[1480px] grid-cols-1 gap-5 px-5 py-5 lg:grid-cols-12">
+            {/* Left Main Column (65% = 8 cols) */}
+            <div className="space-y-5 lg:col-span-8">
+              {/* 03 · LIVE LANGGRAPH EXECUTION STREAM (OMA Run Viewer Node Style) */}
+              <section className="rounded-md border border-[#1C1F24] bg-[#111317] p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                    03 · LIVE LANGGRAPH EXECUTION STREAM
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-500">
+                    Cyclical StateGraph · Conditional Routing &amp; Reflexion Loop
+                  </span>
+                </div>
+
+                <div className="dag-dot-grid relative overflow-x-auto rounded-md border border-[#1C1F24] p-5">
+                  <div className="relative min-w-[740px]">
+                    {/* SVG Curved Connectors Behind Nodes */}
+                    <svg
+                      className="pointer-events-none absolute inset-0 h-full w-full"
+                      viewBox="0 0 1000 320"
+                      preserveAspectRatio="none"
+                    >
+                      <defs>
+                        <marker
+                          id="arrow-muted"
+                          viewBox="0 0 10 10"
+                          refX="8"
+                          refY="5"
+                          markerWidth="6"
+                          markerHeight="6"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1 L 8 5 L 0 9 z" fill="#475569" />
+                        </marker>
+                        <marker
+                          id="arrow-orange"
+                          viewBox="0 0 10 10"
+                          refX="8"
+                          refY="5"
+                          markerWidth="6"
+                          markerHeight="6"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1 L 8 5 L 0 9 z" fill="#E85D2A" />
+                        </marker>
+                      </defs>
+
+                      {/* Parse -> Retrieve */}
+                      <path
+                        d="M 155 72 L 210 72"
+                        stroke="#475569"
+                        strokeWidth="1.5"
+                        fill="none"
+                        markerEnd="url(#arrow-muted)"
+                      />
+                      {/* Retrieve -> Classify */}
+                      <path
+                        d="M 375 72 L 430 72"
+                        stroke="#475569"
+                        strokeWidth="1.5"
+                        fill="none"
+                        markerEnd="url(#arrow-muted)"
+                      />
+                      {/* Loopback: Classify -> Retrieve */}
+                      <path
+                        d="M 510 34 C 480 6, 330 6, 295 34"
+                        stroke="#475569"
+                        strokeWidth="1.25"
+                        strokeDasharray="4 4"
+                        fill="none"
+                        markerEnd="url(#arrow-muted)"
+                      />
+                      {/* Classify -> Ops Report */}
+                      <path
+                        d="M 595 72 L 665 72"
+                        stroke="#38BDF8"
+                        strokeOpacity="0.6"
+                        strokeWidth="1.5"
+                        fill="none"
+                        markerEnd="url(#arrow-muted)"
+                      />
+                      {/* Ops Report -> GitHub Post */}
+                      <path
+                        d="M 815 72 L 850 72"
+                        stroke="#475569"
+                        strokeWidth="1.5"
+                        fill="none"
+                        markerEnd="url(#arrow-muted)"
+                      />
+                      {/* Classify -> Generate Patch (curved down) */}
+                      <path
+                        d="M 512 114 C 512 155, 305 155, 305 182"
+                        stroke="#E85D2A"
+                        strokeOpacity="0.7"
+                        strokeWidth="1.5"
+                        fill="none"
+                        markerEnd="url(#arrow-orange)"
+                      />
+                      {/* Generate Patch <-> Guardrails & Docker TDD */}
+                      <path
+                        d="M 410 222 L 465 222"
+                        stroke="#475569"
+                        strokeWidth="1.5"
+                        fill="none"
+                        markerEnd="url(#arrow-muted)"
+                      />
+                      <path
+                        d="M 545 270 C 510 302, 345 302, 310 270"
+                        stroke="#E85D2A"
+                        strokeOpacity="0.75"
+                        strokeWidth="1.25"
+                        strokeDasharray="4 4"
+                        fill="none"
+                        markerEnd="url(#arrow-orange)"
+                      />
+                      {/* Guardrails -> Emit PR Report & Human Review */}
+                      <path
+                        d="M 655 215 C 710 215, 730 195, 785 195"
+                        stroke="#475569"
+                        strokeWidth="1.5"
+                        fill="none"
+                        markerEnd="url(#arrow-muted)"
+                      />
+                      <path
+                        d="M 655 232 C 710 232, 730 268, 785 268"
+                        stroke="#475569"
+                        strokeWidth="1.5"
+                        fill="none"
+                        markerEnd="url(#arrow-muted)"
+                      />
+                    </svg>
+
+                    {/* Loopback label */}
+                    <div className="mb-2 flex justify-center">
+                      <span className="rounded border border-[#242932] bg-[#111317] px-2.5 py-0.5 font-mono text-[9.5px] text-slate-400">
+                        ↺ needs_more_context (&lt; 2 hops)
+                      </span>
+                    </div>
+
+                    {/* Row 1: Parse -> Retrieve -> Classify -> Ops -> GitHub */}
+                    <div className="grid grid-cols-12 items-center gap-3">
+                      <div className="col-span-2">
+                        <OmaNodeCard
+                          stepTag="NODE 01"
+                          title="Parse Incident"
+                          toolLabel="gemini-3.5-flash-lite"
+                          status={nodeStates.parse_incident}
+                          durationSec={nodeDurations.parse_incident}
+                        />
+                      </div>
+                      <div className="col-span-1" />
+                      <div className="col-span-2">
+                        <OmaNodeCard
+                          stepTag="NODE 02"
+                          title="Retrieve Code RAG"
+                          toolLabel="MCP :8765"
+                          status={nodeStates.retrieve_code}
+                          durationSec={nodeDurations.retrieve_code}
+                        />
+                      </div>
+                      <div className="col-span-1" />
+                      <div className="col-span-2">
+                        <OmaNodeCard
+                          stepTag="NODE 03"
+                          title="Classify Gate"
+                          toolLabel="LangGraph Router"
+                          status={nodeStates.classify_incident}
+                          durationSec={nodeDurations.classify_incident}
+                        />
+                      </div>
+                      <div className="col-span-1 text-center font-mono text-[9.5px] text-sky-400">
+                        ops
+                      </div>
+                      <div className="col-span-3 grid grid-cols-2 gap-2.5">
+                        <OmaNodeCard
+                          stepTag="NODE 06B"
+                          title="Ops Report"
+                          toolLabel="Runbook"
+                          status={nodeStates.emit_ops_report}
+                          durationSec={nodeDurations.emit_ops_report}
+                        />
+                        <OmaNodeCard
+                          stepTag="NODE 07"
+                          title="GitHub Post"
+                          toolLabel={publishedUrl ? "Published" : "Approve CTA"}
+                          status={nodeStates.github_publisher}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Middle Branch Tag */}
+                    <div className="my-3 grid grid-cols-12 items-center font-mono text-[10px]">
+                      <div className="col-span-4" />
+                      <div className="col-span-3 text-center text-[#FF8A5B]">
+                        ↓ code_bug
+                      </div>
+                      <div className="col-span-5 text-center text-slate-500">
+                        ↺ reflexion retry (&lt; 3)
+                      </div>
+                    </div>
+
+                    {/* Row 2: Generate Patch <-> Guardrails & Docker TDD -> Emit PR / Human Review */}
+                    <div className="grid grid-cols-12 items-center gap-3">
+                      <div className="col-span-2 flex justify-end">
+                        <span className="rounded border border-[#242932] bg-[#111317] px-2.5 py-1 font-mono text-[9.5px] text-slate-400">
+                          TDD Reflexion
+                        </span>
+                      </div>
+                      <div className="col-span-3">
+                        <OmaNodeCard
+                          stepTag="NODE 04"
+                          title="Generate Patch"
+                          toolLabel="Search / Replace"
+                          status={nodeStates.generate_patch}
+                          durationSec={nodeDurations.generate_patch}
+                        />
+                      </div>
+                      <div className="col-span-1 text-center font-mono text-xs text-slate-500">
+                        ⇄
+                      </div>
+                      <div className="col-span-3">
+                        <OmaNodeCard
+                          stepTag="NODE 05"
+                          title="Guardrails & Docker TDD"
+                          toolLabel="node:20-alpine"
+                          status={nodeStates.validate_and_test}
+                          durationSec={nodeDurations.validate_and_test}
+                          retryCount={patchAttempts}
+                        />
+                      </div>
+                      <div className="col-span-3 space-y-2.5">
+                        <OmaNodeCard
+                          stepTag="NODE 06A"
+                          title="Emit PR Report"
+                          toolLabel="Unified Diff"
+                          status={nodeStates.emit_pr_ready_summary}
+                          durationSec={nodeDurations.emit_pr_ready_summary}
+                        />
+                        <OmaNodeCard
+                          stepTag="NODE 06C"
+                          title="Human Review"
+                          toolLabel="Escalation"
+                          status={nodeStates.emit_human_escalation}
+                          durationSec={nodeDurations.emit_human_escalation}
+                        />
+                      </div>
+                    </div>
                   </div>
-                )}
+                </div>
+              </section>
 
-                {completeData.reasoning && !completeData.root_cause && (
-                  <div className="rounded border border-sky-500/25 bg-sky-500/8 px-3 py-2.5 text-[12.5px] text-sky-100">
-                    <span className="font-mono text-[11px] font-semibold text-sky-300">
-                      Ops Reasoning:{" "}
+              {errorMsg && (
+                <div className="rounded border border-rose-500/40 bg-rose-500/10 p-3 font-mono text-xs text-rose-300">
+                  Error: {errorMsg}
+                </div>
+              )}
+
+              {/* Result & Unified Diff Section (Auto-scrolls into view on completion) */}
+              <section
+                ref={resultSectionRef}
+                className="scroll-mt-24 rounded-md border border-[#1C1F24] bg-[#111317] p-4 space-y-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] font-semibold uppercase ${
+                        isPrReady
+                          ? "border-[#22C55E]/45 bg-[#22C55E]/15 text-[#4ADE80] shadow-[0_0_12px_rgba(34,197,94,0.2)]"
+                          : isOpsReport
+                          ? "border-sky-500/45 bg-sky-500/15 text-sky-300"
+                          : isHumanReview
+                          ? "border-rose-500/45 bg-rose-500/15 text-rose-300"
+                          : "border-[#1C1F24] bg-[#0B0D10] text-slate-400"
+                      }`}
+                    >
+                      STATUS: {completeData ? completeData.status : "awaiting run"}
                     </span>
-                    {completeData.reasoning}
+
+                    {completeData && isPrReady && (
+                      <span className="rounded border border-[#1C1F24] bg-[#0B0D10] px-2.5 py-1 font-mono text-[11px] text-slate-300">
+                        fix/triage-{completeData.run_id.slice(0, 8)} · Dry-run verified
+                      </span>
+                    )}
                   </div>
-                )}
 
-                {completeData.unified_diff ? (
-                  <DiffViewer diff={completeData.unified_diff} />
-                ) : (
-                  <pre className="max-h-60 overflow-y-auto rounded border border-[#1C1F24] bg-[#0B0D10] p-3 font-mono text-[11.5px] text-slate-300 whitespace-pre-wrap">
-                    {completeData.report_text}
-                  </pre>
-                )}
-              </>
-            ) : (
-              <div className="rounded border border-dashed border-[#1C1F24] bg-[#0B0D10] px-4 py-6 text-center font-mono text-xs text-slate-500">
-                Select a simulated crash trigger or paste a stack trace, then click{" "}
-                <span className="text-slate-300">▶ Run PatchPilot</span>.
-              </div>
-            )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!completeData}
+                      onClick={handleCopyPatch}
+                      className="rounded border border-[#242932] bg-[#0B0D10] px-3 py-1.5 font-mono text-[11px] text-slate-300 transition hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {copiedDiff ? "Copied ✓" : "Copy Patch"}
+                    </button>
 
-            {/* Bottom Post Action Bar (Dimmed until solved & ready) */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1C1F24] pt-3">
-              <div className="font-mono text-[11px] text-slate-400">
-                {publishedUrl ? (
-                  <span className="text-[#4ADE80]">
-                    Posted to GitHub:{" "}
+                    <button
+                      type="button"
+                      disabled={!canPostToGitHub || isPublishing}
+                      onClick={handlePostToGitHub}
+                      className={`rounded px-4 py-1.5 font-mono text-[11.5px] font-semibold transition ${
+                        canPostToGitHub && !isPublishing
+                          ? "bg-[#E85D2A] text-black hover:bg-[#F06D3D] shadow-sm"
+                          : "cursor-not-allowed border border-[#1C1F24] bg-[#0B0D10] text-slate-500 opacity-45"
+                      }`}
+                    >
+                      {isPublishing
+                        ? "Posting..."
+                        : publishedUrl
+                        ? "Posted ✓"
+                        : isOpsReport
+                        ? "Post Ops Issue"
+                        : "Approve & Open Draft PR"}
+                    </button>
+                  </div>
+                </div>
+
+                {publishedUrl && (
+                  <div className="rounded border border-[#22C55E]/35 bg-[#22C55E]/10 px-3 py-2 font-mono text-xs text-[#86EFAC]">
+                    Published to GitHub:{" "}
                     <a
                       href={publishedUrl}
                       target="_blank"
@@ -944,136 +1158,169 @@ export function App() {
                     >
                       {publishedUrl}
                     </a>
-                  </span>
-                ) : publishNote ? (
-                  <span className="text-slate-300">{publishNote}</span>
-                ) : canPostToGitHub ? (
-                  <span>
-                    Ready to post {isPrReady ? "Draft PR" : "Ops Issue"} to GitHub.
-                  </span>
-                ) : (
-                  <span className="text-slate-500">
-                    Post button enables automatically once triage finishes cleanly.
-                  </span>
-                )}
-                {publishError && (
-                  <div className="mt-1 text-rose-400">Publish error: {publishError}</div>
-                )}
-              </div>
-
-              <button
-                type="button"
-                disabled={!canPostToGitHub || isPublishing}
-                onClick={handlePostToGitHub}
-                style={
-                  canPostToGitHub && !isPublishing
-                    ? { backgroundColor: "var(--accent)" }
-                    : undefined
-                }
-                className={`rounded px-4 py-2 font-mono text-xs font-semibold transition ${
-                  canPostToGitHub && !isPublishing
-                    ? "text-black hover:opacity-95 shadow-sm"
-                    : "cursor-not-allowed border border-[#1C1F24] bg-[#0B0D10] text-slate-500 opacity-45"
-                }`}
-              >
-                {isPublishing
-                  ? "Posting to GitHub..."
-                  : publishedUrl
-                  ? "Posted ✓"
-                  : isOpsReport
-                  ? "Post Ops Issue"
-                  : "Approve & Open Draft PR"}
-              </button>
-            </div>
-          </div>
-
-          {/* 04 · EXECUTION TRACE & DOCKER TDD AUDIT */}
-          <div className="rounded border border-[#1C1F24] bg-[#111317] p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
-                04 · EXECUTION TRACE & DOCKER TDD AUDIT
-              </span>
-              <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
-                <span
-                  className={`rounded border px-2 py-0.5 ${
-                    phaseAPassed
-                      ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#4ADE80]"
-                      : "border-[#1C1F24] bg-[#0B0D10] text-slate-500"
-                  }`}
-                >
-                  Phase A: Repro Fail {phaseAPassed ? "✓" : "·"}
-                </span>
-                <span
-                  className={`rounded border px-2 py-0.5 ${
-                    phaseBPassed
-                      ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#4ADE80]"
-                      : "border-[#1C1F24] bg-[#0B0D10] text-slate-500"
-                  }`}
-                >
-                  Phase B: Patch Pass {phaseBPassed ? "✓" : "·"}
-                </span>
-              </div>
-            </div>
-
-            <div className="max-h-48 overflow-y-auto rounded border border-[#1C1F24] bg-[#0B0D10] p-3 font-mono text-[11.5px] leading-relaxed">
-              {traceLog.length === 0 ? (
-                <div className="text-slate-600">No execution trace yet.</div>
-              ) : (
-                traceLog.map((entry, i) => {
-                  const isReject = entry.includes("GUARDRAIL REJECT") || entry.includes("FAILED");
-                  const isPass = entry.includes("DOCKER TDD PASSED") || entry.includes("DONE");
-                  return (
-                    <div
-                      key={i}
-                      style={isReject ? { color: "var(--accent-text)" } : undefined}
-                      className={
-                        isReject
-                          ? "font-medium"
-                          : isPass
-                          ? "text-[#4ADE80]"
-                          : "text-slate-300"
-                      }
-                    >
-                      {entry}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            {/* Collapsible Code RAG Chunks Preview */}
-            {completeData && completeData.retrieved_chunks.length > 0 && (
-              <div className="rounded border border-[#1C1F24] bg-[#0B0D10]">
-                <button
-                  type="button"
-                  onClick={() => setChunksExpanded((v) => !v)}
-                  className="flex w-full items-center justify-between px-3 py-2 font-mono text-[11px] text-slate-300 hover:text-white"
-                >
-                  <span>Code RAG Chunks ({completeData.retrieved_chunks.length})</span>
-                  <span>{chunksExpanded ? "▾" : "▸"}</span>
-                </button>
-                {chunksExpanded && (
-                  <div className="space-y-2 border-t border-[#1C1F24] p-3">
-                    {completeData.retrieved_chunks.map((chunk, idx) => (
-                      <div
-                        key={idx}
-                        className="rounded border border-[#1C1F24] bg-[#111317] p-2.5"
-                      >
-                        <div className="font-mono text-[10.5px] text-slate-400">
-                          {chunk.file_path}:{chunk.start_line}-{chunk.end_line}
-                        </div>
-                        <pre className="mt-1 overflow-x-auto font-mono text-[10.5px] text-slate-300">
-                          {chunk.preview}
-                        </pre>
-                      </div>
-                    ))}
                   </div>
                 )}
+
+                {publishError && (
+                  <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300">
+                    Publish error: {publishError}
+                  </div>
+                )}
+
+                {completeData ? (
+                  <>
+                    {completeData.root_cause && (
+                      <div className="rounded border border-[#1C1F24] bg-[#0B0D10] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-200">
+                        <span className="font-mono text-[11px] font-semibold text-slate-400">
+                          Root Cause:{" "}
+                        </span>
+                        {completeData.root_cause}
+                      </div>
+                    )}
+
+                    {completeData.reasoning && !completeData.root_cause && (
+                      <div className="rounded border border-sky-500/25 bg-sky-500/8 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-sky-100">
+                        <span className="font-mono text-[11px] font-semibold text-sky-300">
+                          Ops Reasoning:{" "}
+                        </span>
+                        {completeData.reasoning}
+                      </div>
+                    )}
+
+                    {completeData.unified_diff ? (
+                      <DiffViewer diff={completeData.unified_diff} />
+                    ) : (
+                      <pre className="max-h-72 overflow-y-auto rounded border border-[#1C1F24] bg-[#0B0D10] p-3 font-mono text-[11.5px] text-slate-300 whitespace-pre-wrap">
+                        {completeData.report_text}
+                      </pre>
+                    )}
+
+                    {completeData.retrieved_chunks.length > 0 && (
+                      <div className="rounded border border-[#1C1F24] bg-[#0B0D10]">
+                        <button
+                          type="button"
+                          onClick={() => setChunksExpanded((v) => !v)}
+                          className="flex w-full items-center justify-between px-3 py-2 font-mono text-[11px] text-slate-300 hover:text-white"
+                        >
+                          <span>Code RAG Chunks ({completeData.retrieved_chunks.length})</span>
+                          <span>{chunksExpanded ? "▾" : "▸"}</span>
+                        </button>
+                        {chunksExpanded && (
+                          <div className="space-y-2 border-t border-[#1C1F24] p-3">
+                            {completeData.retrieved_chunks.map((chunk, idx) => (
+                              <div
+                                key={idx}
+                                className="rounded border border-[#1C1F24] bg-[#111317] p-2.5"
+                              >
+                                <div className="font-mono text-[10.5px] text-slate-400">
+                                  {chunk.file_path}:{chunk.start_line}-{chunk.end_line}
+                                </div>
+                                <pre className="mt-1 overflow-x-auto font-mono text-[10.5px] text-slate-300">
+                                  {chunk.preview}
+                                </pre>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="rounded border border-dashed border-[#1C1F24] bg-[#0B0D10] px-4 py-8 text-center font-mono text-xs text-slate-500">
+                    {isRunning
+                      ? "LangGraph is executing... Result & unified diff will appear here automatically."
+                      : "Waiting for run completion."}
+                  </div>
+                )}
+
+                {publishNote && !publishedUrl && (
+                  <div className="font-mono text-[11px] text-slate-500">{publishNote}</div>
+                )}
+              </section>
+            </div>
+
+            {/* Right Sticky Sidebar (35% = 4 cols) */}
+            <aside className="lg:col-span-4">
+              <div className="flex flex-col rounded-md border border-[#1C1F24] bg-[#111317] p-4 lg:sticky lg:top-[88px] lg:h-[calc(100vh-104px)]">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                    04 · EXECUTION TRACE &amp; DOCKER TDD AUDIT
+                  </span>
+                </div>
+
+                {/* Header Status Chips */}
+                <div className="mb-3 flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
+                  <span
+                    className={`rounded border px-2 py-0.5 ${
+                      phaseAPassed
+                        ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#4ADE80]"
+                        : "border-[#1C1F24] bg-[#0B0D10] text-slate-500"
+                    }`}
+                  >
+                    Phase A: Repro Fail {phaseAPassed ? "✓" : "·"}
+                  </span>
+                  <span
+                    className={`rounded border px-2 py-0.5 ${
+                      phaseBPassed
+                        ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#4ADE80]"
+                        : "border-[#1C1F24] bg-[#0B0D10] text-slate-500"
+                    }`}
+                  >
+                    Phase B: Patch Pass {phaseBPassed ? "✓" : "·"}
+                  </span>
+                </div>
+
+                {/* Animated Log Stream */}
+                <div
+                  ref={traceContainerRef}
+                  className="flex-1 overflow-y-auto rounded border border-[#1C1F24] bg-[#0B0D10] p-3 font-mono text-[11.5px] leading-relaxed space-y-1.5"
+                >
+                  {traceLog.length === 0 ? (
+                    <div className="text-slate-600">
+                      {isRunning ? "Connecting to SSE stream..." : "No execution trace yet."}
+                    </div>
+                  ) : (
+                    traceLog.map((entry, i) => {
+                      const isReject =
+                        entry.includes("GUARDRAIL REJECT") || entry.includes("FAILED");
+                      const isPass =
+                        entry.includes("DOCKER TDD PASSED") || entry.includes("DONE");
+                      return (
+                        <div
+                          key={i}
+                          className={`trace-entry-animate rounded-r px-2 py-1 ${
+                            isReject
+                              ? "border-l-2 border-[#E85D2A] bg-[#E85D2A]/10 text-[#FF8A5B]"
+                              : isPass
+                              ? "border-l-2 border-[#22C55E] bg-[#22C55E]/10 text-[#4ADE80]"
+                              : "border-l-2 border-[#242932] text-slate-300"
+                          }`}
+                        >
+                          {entry}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Frozen Footer Badge */}
+                <div className="mt-3 flex items-center justify-between border-t border-[#1C1F24] pt-2.5 font-mono text-[10px]">
+                  {traceFrozen ? (
+                    <span className="rounded border border-[#242932] bg-[#0B0D10] px-2 py-0.5 text-slate-400">
+                      TRACE FROZEN · RUN COMPLETE
+                    </span>
+                  ) : (
+                    <span className="text-[#FF8A5B]">
+                      {isRunning ? "● LIVE STREAMING" : "IDLE"}
+                    </span>
+                  )}
+                  <span className="text-slate-500">{traceLog.length} events</span>
+                </div>
               </div>
-            )}
-          </div>
-        </section>
-      </main>
+            </aside>
+          </main>
+        </>
+      )}
     </div>
   );
 }
