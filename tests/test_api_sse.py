@@ -85,3 +85,43 @@ def test_stream_unknown_run_id_404() -> None:
     client = TestClient(api.app)
     resp = client.get("/api/stream/nonexistent-id")
     assert resp.status_code == 404
+
+
+def test_parse_retrieved_chunks() -> None:
+    raw = (
+        "--- services/geminiService.ts:1280-1310 ---\n"
+        "const extractCleanContent = (text: string): string => {\n"
+        "  return text.trim();\n"
+        "};\n"
+        "--- utils/parseCode.ts:10-25 ---\n"
+        "export function parseCode() {}"
+    )
+    chunks = api._parse_retrieved_chunks(raw)
+    assert len(chunks) == 2
+    assert chunks[0]["file_path"] == "services/geminiService.ts"
+    assert chunks[0]["start_line"] == 1280
+    assert chunks[0]["end_line"] == 1310
+    assert "extractCleanContent" in chunks[0]["preview"]
+
+
+def test_publish_run_endpoint_and_404() -> None:
+    client = TestClient(api.app)
+    missing = client.post("/api/publish/does-not-exist")
+    assert missing.status_code == 404
+
+    api._COMPLETED_RUNS["run123"] = (
+        {"final_status": "pr_ready", "trace_log": []},  # type: ignore[typeddict-item]
+        "--- a/foo.ts\n+++ b/foo.ts\n",
+    )
+    try:
+        with patch(
+            "api.publish_triage_result",
+            return_value="https://github.com/Uganthan-V/Build_Site/pull/99",
+        ):
+            ok = client.post("/api/publish/run123")
+            assert ok.status_code == 200
+            data = ok.json()
+            assert data["run_id"] == "run123"
+            assert data["github_url"] == "https://github.com/Uganthan-V/Build_Site/pull/99"
+    finally:
+        api._COMPLETED_RUNS.pop("run123", None)
