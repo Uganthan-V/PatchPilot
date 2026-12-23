@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import threading
 import time
 from typing import TypeVar
 
@@ -22,6 +24,12 @@ MAX_RETRIEVALS = 2
 MAX_CONTEXT_CHUNKS = 10
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+_CACHE_LOCK = threading.Lock()
+# Key: sha256(model + system_instruction) -> (cached_content_name, expires_at_monotonic)
+_EXPLICIT_CACHE_REGISTRY: dict[str, tuple[str, float]] = {}
+_EXPLICIT_CACHE_TTL_SEC = 300
+_MIN_EXPLICIT_CACHE_CHARS = 4096
 
 
 def _format_dedup_chunks(
@@ -107,6 +115,44 @@ def _extract_usage(response: object) -> dict[str, int]:
     return {"prompt_tokens": prompt, "cached_tokens": cached, "output_tokens": output}
 
 
+def _get_or_create_explicit_cache(
+    client: genai.Client,
+    model: str,
+    system_instruction: str,
+) -> str | None:
+    """Create or reuse a Gemini explicit CachedContent for `system_instruction` (>= ~1024 tokens)."""
+    if len(system_instruction) < _MIN_EXPLICIT_CACHE_CHARS:
+        return None
+
+    cache_key = hashlib.sha256(f"{model}|{system_instruction}".encode()).hexdigest()
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = _EXPLICIT_CACHE_REGISTRY.get(cache_key)
+        if entry is not None and now < entry[1] - 30.0:
+            return entry[0]
+
+    try:
+        cached_obj = client.caches.create(
+            model=model,
+            config=types.CreateCachedContentConfig(
+                system_instruction=system_instruction,
+                contents=["Static repository context and system instructions."],
+                ttl=f"{_EXPLICIT_CACHE_TTL_SEC}s",
+            ),
+        )
+        cache_name = getattr(cached_obj, "name", None)
+        if cache_name:
+            with _CACHE_LOCK:
+                _EXPLICIT_CACHE_REGISTRY[cache_key] = (
+                    cache_name,
+                    time.monotonic() + _EXPLICIT_CACHE_TTL_SEC,
+                )
+            return cache_name
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def call_gemini_structured(
     system_prefix: str,
     dynamic_content: str,
@@ -117,12 +163,19 @@ def call_gemini_structured(
     max_retries: int = 6,
     system_instruction: str | None = None,
 ) -> tuple[TModel, dict[str, int]]:
-    """Call Gemini with prefix-first prompt layout, cache telemetry, and 429/503 backoff."""
+    """Call Gemini with explicit context caching, prefix-first layout, and 429/503 backoff."""
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    if system_instruction is not None:
-        contents = f"{system_prefix.strip()}\n\n{dynamic_content.strip()}" if system_prefix.strip() else dynamic_content.strip()
-    else:
-        contents = f"{system_prefix.strip()}\n\n{dynamic_content.strip()}"
+    contents = (
+        f"{system_prefix.strip()}\n\n{dynamic_content.strip()}"
+        if system_prefix.strip()
+        else dynamic_content.strip()
+    )
+
+    cached_name = (
+        _get_or_create_explicit_cache(client, model, system_instruction)
+        if system_instruction
+        else None
+    )
 
     delay = 3.0
     last_exc: Exception | None = None
@@ -133,7 +186,9 @@ def call_gemini_structured(
                 "response_schema": response_schema,
                 "temperature": temperature,
             }
-            if system_instruction is not None:
+            if cached_name:
+                config_kwargs["cached_content"] = cached_name
+            elif system_instruction is not None:
                 config_kwargs["system_instruction"] = system_instruction
             response = client.models.generate_content(
                 model=model,
@@ -145,6 +200,10 @@ def call_gemini_structured(
         except Exception as exc:
             last_exc = exc
             msg = str(exc).upper()
+            # If cached_content expired or is invalid, drop it and retry uncached
+            if cached_name and ("CACHEDCONTENT" in msg or "NOT_FOUND" in msg or "EXPIRED" in msg):
+                cached_name = None
+                continue
             if (
                 "429" in msg
                 or "RESOURCE_EXHAUSTED" in msg
