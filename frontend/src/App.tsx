@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 const API_BASE = "http://127.0.0.1:8000";
 
-type ThemeMode = "orange" | "green";
 type NodeStatus = "idle" | "active" | "done" | "skipped" | "error";
 
 interface Preset {
@@ -213,7 +212,6 @@ function DagNodeCard({ label, sublabel, status, durationSec, badgeText }: DagNod
 }
 
 export function App() {
-  const [theme, setTheme] = useState<ThemeMode>("orange");
   const [presets, setPresets] = useState<Preset[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState<string>("");
   const [incidentText, setIncidentText] = useState<string>("");
@@ -396,6 +394,10 @@ export function App() {
             const isOps = payload.status.startsWith("ops_report:");
             const isHuman = payload.status === "needs_human_review";
 
+            next.parse_incident = "done";
+            next.retrieve_code = "done";
+            next.classify_incident = "done";
+
             if (isOps) {
               next.generate_patch = "skipped";
               next.validate_and_test = "skipped";
@@ -404,11 +406,15 @@ export function App() {
               next.emit_ops_report = "done";
               next.github_publisher = "skipped";
             } else if (isHuman) {
+              next.generate_patch = "done";
+              next.validate_and_test = "done";
               next.emit_ops_report = "skipped";
               next.emit_pr_ready_summary = "skipped";
               next.emit_human_escalation = "done";
               next.github_publisher = "skipped";
             } else {
+              next.generate_patch = "done";
+              next.validate_and_test = "done";
               next.emit_ops_report = "skipped";
               next.emit_human_escalation = "skipped";
               next.emit_pr_ready_summary = "done";
@@ -486,7 +492,7 @@ export function App() {
     : "IDLE";
 
   return (
-    <div data-theme={theme} className="min-h-screen bg-[#090A0C] text-[#F3F4F6]">
+    <div className="min-h-screen bg-[#090A0C] text-[#F3F4F6]">
       {/* Top Header Bar */}
       <header className="border-b border-[#1C1F24] bg-[#0B0D10]/95 backdrop-blur">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-5 py-3.5">
@@ -539,34 +545,6 @@ export function App() {
             >
               ↻
             </button>
-
-            {/* Orange / Green Theme Switcher */}
-            <div className="flex items-center rounded border border-[#1C1F24] bg-[#111317] p-0.5 font-mono text-[11px]">
-              <button
-                type="button"
-                onClick={() => setTheme("orange")}
-                className={`flex items-center gap-1.5 rounded px-2 py-1 transition ${
-                  theme === "orange"
-                    ? "bg-[#E85D2A]/20 text-[#FF8A5B] border border-[#E85D2A]/45"
-                    : "text-slate-400 hover:text-slate-200 border border-transparent"
-                }`}
-              >
-                <span className="h-2 w-2 rounded-full bg-[#E85D2A]" />
-                Orange
-              </button>
-              <button
-                type="button"
-                onClick={() => setTheme("green")}
-                className={`flex items-center gap-1.5 rounded px-2 py-1 transition ${
-                  theme === "green"
-                    ? "bg-[#22C55E]/20 text-[#4ADE80] border border-[#22C55E]/45"
-                    : "text-slate-400 hover:text-slate-200 border border-transparent"
-                }`}
-              >
-                <span className="h-2 w-2 rounded-full bg-[#22C55E]" />
-                Green
-              </button>
-            </div>
           </div>
         </div>
       </header>
